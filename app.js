@@ -10,6 +10,7 @@ console.log("✅ app.js loaded");
 /* --------------------- DOM --------------------- */
 const $ = (id) => document.getElementById(id);
 const isWeChatBrowser = /MicroMessenger/i.test(navigator.userAgent);
+const isMobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const root = $("experience");
 const els = {
   intro: $("intro"),
@@ -1460,3 +1461,5 @@ document.addEventListener("keydown", (e) => {
 });
 
 console.log("✅ 全部交互已绑定");
+
+if (!isMobileDevice) loadHandModel();
