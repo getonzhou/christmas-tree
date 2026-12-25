@@ -2,7 +2,8 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 
-const PORT = 5173;
+const HOST = "127.0.0.1";
+const PORT = Number(process.env.PORT || 5174);
 const ROOT = __dirname;
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -84,8 +85,8 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`✅ Server running at http://127.0.0.1:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`✅ Server running at http://${HOST}:${PORT}`);
   const n = scanRootPhotos().length;
   console.log(`🖼️  根目录检测到 ${n} 张图片，将自动挂到树上`);
 });

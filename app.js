@@ -79,6 +79,7 @@ let modelOk = false;
 let stream = null;
 let loopRunning = false;
 let lastVideoTime = -1;
+let lastInferenceAt = -Infinity;
 let overlayCtx = els.overlay.getContext("2d");
 let trailCtx = els.trail.getContext("2d");
 const pinchStates = [false, false];
@@ -1002,12 +1003,21 @@ function renderMemory() {
     del.className = "memory-card__remove";
     del.setAttribute("aria-label", "删除照片");
     del.textContent = "×";
-    del.addEventListener("click", (e) => { e.stopPropagation(); removePhoto(rec.id); });
     card.appendChild(del);
 
     const open = () => { closeMemory(); openViewer(rec); };
     card.addEventListener("click", open);
     card.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
+    del.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        await deletePhotoFromDevice(rec._localPhotoId);
+        removePhoto(rec.id);
+      } catch (error) {
+        console.error("本机照片删除失败", error);
+        showToast("照片未能从此设备删除，请重试");
+      }
+    });
     els.memoryList.appendChild(card);
   });
   els.memoryCount.textContent = String(photos.length).padStart(2, "0");
@@ -1030,20 +1040,112 @@ els.memoryBtn.addEventListener("click", openMemory);
 els.memoryClose.addEventListener("click", closeMemory);
 els.memoryScrim.addEventListener("click", closeMemory);
 
-/** 批量添加图片文件 */
-function addFiles(files) {
-  let n = 0;
-  for (const f of files) {
-    if (!f.type.startsWith("image/")) continue;
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      addPhoto(e.target.result, f.name.replace(/\.[^.]+$/, ""));
-      n++;
-      if (n === 1) showToast("回忆已落在树上 ✦");
+const PHOTO_DB_NAME = "christmas-tree-photos-v1";
+let photoDbPromise;
+function openPhotoDatabase() {
+  if (!("indexedDB" in window)) return Promise.reject(new Error("此浏览器不支持本机照片保存"));
+  if (photoDbPromise) return photoDbPromise;
+  photoDbPromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(PHOTO_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("photos")) {
+        request.result.createObjectStore("photos", { keyPath: "id" });
+      }
     };
-    reader.readAsDataURL(f);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("无法打开本机照片库"));
+  });
+  return photoDbPromise;
+}
+
+async function savePhotoOnDevice(rec) {
+  const db = await openPhotoDatabase();
+  const id = rec._localPhotoId || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction("photos", "readwrite");
+    transaction.objectStore("photos").put({ id, src: rec.src, caption: rec.caption });
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error("本机照片保存失败"));
+    transaction.onabort = () => reject(transaction.error || new Error("本机照片保存已取消"));
+  });
+  rec._localPhotoId = id;
+}
+
+async function deletePhotoFromDevice(id) {
+  if (!id) return;
+  const db = await openPhotoDatabase();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction("photos", "readwrite");
+    transaction.objectStore("photos").delete(id);
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error("本机照片删除失败"));
+    transaction.onabort = () => reject(transaction.error || new Error("本机照片删除已取消"));
+  });
+}
+
+async function restorePhotosFromDevice() {
+  const db = await openPhotoDatabase();
+  const records = await new Promise((resolve, reject) => {
+    const request = db.transaction("photos", "readonly").objectStore("photos").getAll();
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("无法读取本机照片"));
+  });
+  const existing = new Set(photos.map(rec => rec.src));
+  let restored = 0;
+  for (const record of records) {
+    if (!record.src || existing.has(record.src)) continue;
+    const rec = addPhoto(record.src, record.caption);
+    rec._localPhotoId = record.id;
+    existing.add(record.src);
+    restored++;
   }
-  if (![...files].some(f => f.type.startsWith("image/"))) showToast("请选择图片文件");
+  return restored;
+}
+
+function resizePhotoForMobile(file) {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      const maxEdge = 1280;
+      const scale = Math.min(1, maxEdge / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const context = canvas.getContext("2d");
+      if (!context) { reject(new Error("无法处理这张照片")); return; }
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      try { resolve(canvas.toDataURL("image/jpeg", 0.84)); }
+      catch (error) { reject(error); }
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error("照片无法解码"));
+    };
+    image.src = objectUrl;
+  });
+}
+
+/** 批量添加图片文件 */
+async function addFiles(files) {
+  const validFiles = Array.from(files).filter(file => file.type.startsWith("image/"));
+  if (!validFiles.length) { showToast("请选择图片文件"); return; }
+  let added = 0;
+  for (const file of validFiles) {
+    try {
+      const src = await resizePhotoForMobile(file);
+      const rec = addPhoto(src, file.name.replace(/\.[^.]+$/, ""));
+      await savePhotoOnDevice(rec);
+      added++;
+    } catch (error) {
+      console.error("照片导入失败", error);
+      showToast(`「${file.name}」导入失败：${error.message || "请重试"}`, 3200);
+    };
+  }
+  if (added) showToast(`已添加 ${added} 张照片；仅保存在此设备 ✦`, 2800);
 }
 
 els.dropzone.addEventListener("click", () => els.fileInput.click());
@@ -1084,6 +1186,13 @@ let localPhotosLoaded = false;
 async function loadLocalPhotos() {
   if (localPhotosLoaded) return;
   localPhotosLoaded = true;
+  try {
+    const restored = await restorePhotosFromDevice();
+    if (restored) showToast(`已从此设备恢复 ${restored} 张照片 ✦`, 2600);
+  } catch (e) {
+    console.warn("本机照片恢复失败", e);
+    showToast("本机照片暂时无法读取；仍可重新选择照片导入", 3200);
+  }
   try {
     const res = await fetch("./api/photos");
     if (!res.ok) return;
@@ -1156,7 +1265,12 @@ async function startCamera() {
   els.startLabel.textContent = "正在开启…";
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      video: {
+        facingMode: "user",
+        width: { ideal: 480 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 24, max: 30 },
+      },
       audio: false,
     });
     els.webcam.srcObject = stream;
@@ -1165,6 +1279,7 @@ async function startCamera() {
     els.overlay.height = els.webcam.videoHeight || 720;
     els.webcam.classList.add("is-playing");
     lastVideoTime = -1;
+    lastInferenceAt = -Infinity;
     enterExperience(true);
     startLoop();
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
@@ -1223,6 +1338,7 @@ document.addEventListener("fullscreenchange", () => {
 /* ============================================================
    十、检测循环
    ============================================================ */
+const MIN_INFERENCE_INTERVAL_MS = 50;
 function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
@@ -1231,7 +1347,9 @@ function startLoop() {
     requestAnimationFrame(frame);
     if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
     if (els.webcam.currentTime === lastVideoTime) return;
+    if (t - lastInferenceAt < MIN_INFERENCE_INTERVAL_MS) return;
     lastVideoTime = els.webcam.currentTime;
+    lastInferenceAt = t;
 
     let results;
     try {

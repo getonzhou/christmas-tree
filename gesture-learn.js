@@ -31,6 +31,9 @@ const LS_DATA = "xmas_gesture_dataset_v1";
 const LS_NN = "xmas_gesture_nn_v1";
 const LS_CFG = "xmas_gesture_cfg_v1";
 const FEAT_DIM = 52;
+const MIN_SAMPLES_PER_CLASS = 15;
+const TARGET_SAMPLES_PER_CLASS = 20;
+const MAX_SAMPLES_PER_CLASS = 120;
 
 /* --------------------- 数学工具 --------------------- */
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
@@ -88,11 +91,68 @@ export function extractFeatures(lm) {
   return f;
 }
 
+export function createVirtualLandmarks(label) {
+  const lm = Array.from({ length: 21 }, () => ({ x: 0, y: 0, z: 0 }));
+  const set = (index, x, y) => { lm[index] = { x, y, z: 0 }; };
+  set(0, 0, 0);
+  set(1, -0.18, 0.1); set(2, -0.36, 0.05); set(3, -0.53, -0.03); set(4, -0.69, -0.12);
+  set(5, -0.42, -0.58); set(6, -0.48, -0.86); set(7, -0.51, -1.16); set(8, -0.54, -1.45);
+  set(9, 0, -1); set(10, 0, -1.34); set(11, 0, -1.66); set(12, 0, -1.98);
+  set(13, 0.36, -0.78); set(14, 0.4, -1.05); set(15, 0.42, -1.31); set(16, 0.44, -1.56);
+  set(17, 0.62, -0.54); set(18, 0.7, -0.8); set(19, 0.73, -1.02); set(20, 0.76, -1.23);
+
+  const curledFingers = () => {
+    set(6, -0.38, -0.82); set(7, -0.2, -0.84); set(8, -0.11, -0.68);
+    set(10, 0.2, -0.94); set(11, 0.29, -0.75); set(12, 0.13, -0.63);
+    set(14, 0.54, -0.72); set(15, 0.56, -0.54); set(16, 0.4, -0.45);
+    set(18, 0.77, -0.48); set(19, 0.76, -0.3); set(20, 0.61, -0.22);
+  };
+  const openThumb = () => {
+    set(1, -0.24, 0.08); set(2, -0.45, 0.04); set(3, -0.63, -0.02); set(4, -0.8, -0.12);
+  };
+  const touchingThumb = () => {
+    set(1, -0.12, 0.08); set(2, 0.04, -0.08); set(3, 0.08, -0.31); set(4, -0.12, -0.58);
+  };
+
+  if (label === "fist") {
+    curledFingers();
+    set(1, -0.16, 0.08); set(2, -0.22, -0.12); set(3, -0.2, -0.32); set(4, -0.04, -0.43);
+  } else if (label === "open") {
+    openThumb();
+  } else if (label === "pinch") {
+    curledFingers();
+    set(6, -0.4, -0.82); set(7, -0.25, -0.76); set(8, -0.12, -0.58);
+    touchingThumb();
+  } else if (label === "point") {
+    curledFingers();
+    set(6, -0.48, -0.86); set(7, -0.51, -1.16); set(8, -0.54, -1.45);
+    openThumb();
+  } else if (label === "ok") {
+    set(6, -0.39, -0.82); set(7, -0.25, -0.76); set(8, -0.12, -0.58);
+    touchingThumb();
+  } else {
+    // Two raised fingers make a distinct "other" pose, not an empty-hand sample.
+    set(1, -0.24, 0.08); set(2, -0.45, 0.04); set(3, -0.63, -0.02); set(4, -0.8, -0.12);
+    set(14, 0.54, -0.72); set(15, 0.56, -0.54); set(16, 0.4, -0.45);
+    set(18, 0.77, -0.48); set(19, 0.76, -0.3); set(20, 0.61, -0.22);
+  }
+
+  const scale = 0.88 + Math.random() * 0.24;
+  const angle = (Math.random() - 0.5) * 0.55;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  return lm.map(point => ({
+    x: (point.x * cos - point.y * sin) * scale + (Math.random() - 0.5) * 0.016,
+    y: (point.x * sin + point.y * cos) * scale + (Math.random() - 0.5) * 0.016,
+    z: 0,
+  }));
+}
+
 /* ============================================================
    二、记忆库（localStorage 持久化）
    ============================================================ */
 export const dataset = {
   samples: [],
+  dirty: false,
 
   load() {
     try {
@@ -103,16 +163,39 @@ export const dataset = {
     return this.samples;
   },
   save() {
-    try { localStorage.setItem(LS_DATA, JSON.stringify(this.samples)); }
+    try {
+      localStorage.setItem(LS_DATA, JSON.stringify(this.samples));
+      this.dirty = false;
+    }
     catch (e) { console.warn("[learn] 记忆库保存失败", e); }
   },
-  add(features, label) {
+  add(features, label, { persist = true, source = "camera" } = {}) {
     if (!features || KEY_INDEX[label] === undefined) return false;
-    this.samples.push({ f: Array.from(features), label, t: Date.now() });
-    this.save();
+    let classCount = 0;
+    let oldestIndex = -1;
+    for (let i = 0; i < this.samples.length; i++) {
+      if (this.samples[i].label !== label) continue;
+      classCount++;
+      if (oldestIndex < 0) oldestIndex = i;
+    }
+    if (classCount >= MAX_SAMPLES_PER_CLASS && oldestIndex >= 0) this.samples.splice(oldestIndex, 1);
+    const sample = { f: Array.from(features), label, t: Date.now() };
+    if (source !== "camera") sample.source = source;
+    this.samples.push(sample);
+    this.dirty = true;
+    if (persist) this.save();
     return true;
   },
   clear() { this.samples = []; this.save(); },
+  removeSource(source) {
+    const originalSize = this.samples.length;
+    this.samples = this.samples.filter(sample => sample.source !== source);
+    if (this.samples.length !== originalSize) {
+      this.dirty = true;
+      this.save();
+    }
+    return originalSize - this.samples.length;
+  },
   counts() {
     const c = Object.fromEntries(CLASS_KEYS.map(k => [k, 0]));
     for (const s of this.samples) c[s.label]++;
@@ -130,7 +213,9 @@ export const dataset = {
       let n = 0;
       for (const s of arr) {
         if (s && Array.isArray(s.f) && s.f.length === FEAT_DIM && KEY_INDEX[s.label] !== undefined) {
-          this.samples.push({ f: s.f, label: s.label, t: s.t || Date.now() }); n++;
+          const sample = { f: s.f, label: s.label, t: s.t || Date.now() };
+          if (s.source === "virtual") sample.source = "virtual";
+          this.samples.push(sample); n++;
         }
       }
       this.save();
@@ -138,6 +223,25 @@ export const dataset = {
     } catch (e) { throw new Error("导入失败：" + e.message); }
   },
 };
+
+export function addVirtualTrainingSamples(samplesPerClass = TARGET_SAMPLES_PER_CLASS) {
+  if (!Number.isInteger(samplesPerClass) || samplesPerClass < MIN_SAMPLES_PER_CLASS || samplesPerClass > MAX_SAMPLES_PER_CLASS) {
+    throw new Error(`虚拟样本数量需为 ${MIN_SAMPLES_PER_CLASS}–${MAX_SAMPLES_PER_CLASS} 条`);
+  }
+  dataset.removeSource("virtual");
+  let added = 0;
+  for (const label of CLASS_KEYS) {
+    for (let i = 0; i < samplesPerClass; i++) {
+      const features = extractFeatures(createVirtualLandmarks(label));
+      if (!features || !dataset.add(features, label, { persist: false, source: "virtual" })) {
+        throw new Error(`无法生成「${CLASSES.find(c => c.key === label)?.name}」虚拟样本`);
+      }
+      added++;
+    }
+  }
+  dataset.save();
+  return { added, counts: dataset.counts() };
+}
 
 /* ============================================================
    三、k-NN 即时学习分类器（距离加权投票）
@@ -152,11 +256,20 @@ function predictKNN(features, k = 7) {
   const S = dataset.samples;
   if (!S.length || !features) return null;
   const kk = Math.min(k, S.length);
-  // 取最近的 kk 个
-  const near = new Array(S.length);
-  for (let i = 0; i < S.length; i++) near[i] = { s: S[i], d: euclid(features, S[i].f) };
-  near.sort((a, b) => a.d - b.d);
-  const top = near.slice(0, kk);
+  // Keep only the nearest k; sorting the full memory bank on every frame stalls larger sessions.
+  const top = [];
+  const recentCounts = Object.fromEntries(CLASS_KEYS.map(key => [key, 0]));
+  for (let sampleIndex = S.length - 1; sampleIndex >= 0; sampleIndex--) {
+    const sample = S[sampleIndex];
+    if (recentCounts[sample.label] >= MAX_SAMPLES_PER_CLASS) continue;
+    recentCounts[sample.label]++;
+    const d = euclid(features, sample.f);
+    if (top.length === kk && d >= top[kk - 1].d) continue;
+    let i = top.length;
+    while (i > 0 && top[i - 1].d > d) i--;
+    top.splice(i, 0, { s: sample, d });
+    if (top.length > kk) top.pop();
+  }
 
   const scores = Object.fromEntries(CLASS_KEYS.map(k2 => [k2, 0]));
   let total = 0;
@@ -225,15 +338,18 @@ function nnForward(net, x) {
 
 /** 训练神经网络，返回 promise（分批让出主线程，不卡 UI） */
 export async function trainNN(onProgress) {
-  if (dataset.size < 8) throw new Error("样本太少，先采一点再训练（至少 8 条）");
   const counts = dataset.counts();
-  const present = CLASS_KEYS.filter(k => counts[k] > 0);
-  if (present.length < 2) throw new Error("至少需要两个类别的样本才能训练");
+  const missing = CLASSES.filter(c => counts[c.key] < MIN_SAMPLES_PER_CLASS);
+  if (missing.length) {
+    const needs = missing.map(c => `${c.name} ${counts[c.key]}/${MIN_SAMPLES_PER_CLASS}`).join("、");
+    throw new Error(`完整训练需要六种手势各至少 ${MIN_SAMPLES_PER_CLASS} 条；还需：${needs}`);
+  }
 
-  nn = nn || freshNN();
+  nn = freshNN();
   const net = nn;
-  const lr = 0.08, epochs = 90;
+  const lr = 0.03, epochs = 90;
   const data = dataset.samples.map(s => ({ x: s.f, y: KEY_INDEX[s.label] }));
+  const classWeights = CLASS_KEYS.map(k => data.length / (CLASS_KEYS.length * counts[k]));
 
   for (let ep = 0; ep < epochs; ep++) {
     // 打乱
@@ -244,41 +360,36 @@ export async function trainNN(onProgress) {
     let loss = 0;
     for (const { x, y } of data) {
       const { h1, h2, probs } = nnForward(net, x);
-      loss += -Math.log(Math.max(probs[y], 1e-9));
-      // 输出层梯度（softmax + cross entropy）
-      const d3 = probs.map((v, i) => v - (i === y ? 1 : 0));
-      // W3 / b3
-      for (let j = 0; j < net.b3.length; j++) {
-        net.b3[j] -= lr * d3[j];
-        for (let i = 0; i < h2.length; i++) net.W3[i][j] -= lr * h2[i] * d3[j];
-      }
-      // 隐藏层 2 梯度
+      const weight = classWeights[y];
+      loss += -weight * Math.log(Math.max(probs[y], 1e-9));
+      const d3 = probs.map((v, i) => (v - (i === y ? 1 : 0)) * weight);
       const d2 = new Array(net.b2.length).fill(0);
       for (let i = 0; i < h2.length; i++) {
         let s = 0;
         for (let j = 0; j < net.b3.length; j++) s += net.W3[i][j] * d3[j];
         d2[i] = s * (h2[i] > 0 ? 1 : 0);
       }
-      for (let j = 0; j < net.b2.length; j++) {
-        net.b2[j] -= lr * d2[j];
-        for (let i = 0; i < h1.length; i++) net.W2[i][j] -= lr * h1[i] * d2[j];
-      }
-      // 隐藏层 1 梯度
       const d1 = new Array(net.b1.length).fill(0);
       for (let i = 0; i < h1.length; i++) {
         let s = 0;
         for (let j = 0; j < net.b2.length; j++) s += net.W2[i][j] * d2[j];
         d1[i] = s * (h1[i] > 0 ? 1 : 0);
       }
+      for (let j = 0; j < net.b3.length; j++) {
+        net.b3[j] -= lr * d3[j];
+        for (let i = 0; i < h2.length; i++) net.W3[i][j] -= lr * h2[i] * d3[j];
+      }
+      for (let j = 0; j < net.b2.length; j++) {
+        net.b2[j] -= lr * d2[j];
+        for (let i = 0; i < h1.length; i++) net.W2[i][j] -= lr * h1[i] * d2[j];
+      }
       for (let j = 0; j < net.b1.length; j++) {
         net.b1[j] -= lr * d1[j];
         for (let i = 0; i < x.length; i++) net.W1[i][j] -= lr * x[i] * d1[j];
       }
     }
-    if (onProgress && (ep % 6 === 0 || ep === epochs - 1)) {
-      onProgress((ep + 1) / epochs, loss / data.length);
-      await new Promise(res => setTimeout(res, 0)); // 让出主线程
-    }
+    if (onProgress && (ep % 6 === 0 || ep === epochs - 1)) onProgress((ep + 1) / epochs, loss / data.length);
+    await new Promise(res => setTimeout(res, 0)); // 每轮让出主线程，避免训练时阻塞识别与界面。
   }
   saveNN();
   return { epochs, samples: data.length };
@@ -294,19 +405,46 @@ function predictNN(features) {
   return { label: best, confidence: bestScore, margin: sorted[0] - sorted[1], scores };
 }
 function saveNN() { try { localStorage.setItem(LS_NN, JSON.stringify(nn)); } catch (e) {} }
+function isValidNetwork(net) {
+  const validVector = (values, size) => Array.isArray(values) && values.length === size && values.every(Number.isFinite);
+  const validMatrix = (values, rows, cols) => Array.isArray(values) && values.length === rows &&
+    values.every(row => validVector(row, cols));
+  return net &&
+    validMatrix(net.W1, FEAT_DIM, 24) && validVector(net.b1, 24) &&
+    validMatrix(net.W2, 24, 12) && validVector(net.b2, 12) &&
+    validMatrix(net.W3, 12, CLASS_KEYS.length) && validVector(net.b3, CLASS_KEYS.length);
+}
+export function getTrainedModelJSON() {
+  if (!nn) throw new Error("神经网络尚未训练");
+  return JSON.stringify({ version: 1, featureDim: FEAT_DIM, classes: CLASS_KEYS, network: nn });
+}
+async function loadBundledNN() {
+  const response = await fetch(new URL("./gesture-model.json", import.meta.url));
+  if (!response.ok) throw new Error(`预训练模型加载失败：HTTP ${response.status}`);
+  const bundle = await response.json();
+  if (bundle.version !== 1 || bundle.featureDim !== FEAT_DIM ||
+      JSON.stringify(bundle.classes) !== JSON.stringify(CLASS_KEYS) || !isValidNetwork(bundle.network)) {
+    throw new Error("预训练模型格式无效");
+  }
+  nn = bundle.network;
+  saveNN();
+  if (ui) {
+    setStatus("本地预训练模型已加载；合成手势不代表真实手型");
+  }
+  return nn;
+}
 function loadNN() {
   try {
     const r = localStorage.getItem(LS_NN);
     const net = r ? JSON.parse(r) : null;
-    // 类别数变更后（如移除类别）旧模型输出维度不匹配，丢弃避免推理越界
-    nn = (net && Array.isArray(net.b3) && net.b3.length === CLASS_KEYS.length) ? net : null;
+    nn = isValidNetwork(net) ? net : null;
   } catch (e) { nn = null; }
 }
 
 /* ============================================================
    五、配置 + 统一预测入口
    ============================================================ */
-export const config = { engine: "knn", takeover: false, captureLabel: "point", continuous: false, showPanel: true, previewMode: false };
+export const config = { engine: "nn", takeover: true, captureLabel: "point", continuous: false, showPanel: true, previewMode: false };
 function loadCfg() {
   try { Object.assign(config, JSON.parse(localStorage.getItem(LS_CFG) || "{}")); } catch (e) {}
 }
@@ -423,6 +561,19 @@ function syncPreviewBtn() {
 export function initTrainer() {
   if (ui) return ui;
   dataset.load(); loadNN(); loadCfg();
+  if (!nn) {
+    loadBundledNN().catch(error => {
+      console.error("预训练手势模型加载失败", error);
+      config.engine = "knn";
+      config.takeover = false;
+      if (ui) {
+        ui.engine.value = "knn";
+        ui.engineLabel.textContent = "k-NN";
+        ui.takeover.checked = false;
+        setStatus("预训练模型不可用，已回退到规则手势；可重试虚拟训练");
+      }
+    });
+  }
 
   const wrap = document.createElement("div");
   wrap.className = "trainer";
@@ -456,6 +607,9 @@ export function initTrainer() {
 
       <div class="trainer__tools">
         <button class="trainer__btn trainer__btn--primary" id="trainer-continuous">连续采集 <b>关</b></button>
+      </div>
+      <div class="trainer__tools">
+        <button class="trainer__btn" id="trainer-virtual">虚拟训练</button>
         <button class="trainer__btn" id="trainer-train">训练模型</button>
       </div>
       <div class="trainer__tools">
@@ -474,7 +628,7 @@ export function initTrainer() {
         <button class="trainer__btn" id="trainer-reset" title="快捷键 R">↺ 重置识别</button>
         <button class="trainer__btn" id="trainer-preview" title="快捷键 P">◉ 纯预览</button>
       </div>
-      <div class="trainer__status" id="trainer-status">按数字键 1–6 快速采集当前姿势</div>
+      <div class="trainer__status" id="trainer-status">可虚拟训练快速初始化；合成样本不代表真实手型</div>
       <input type="file" id="trainer-file" accept="application/json,.json" hidden>
     </div>`;
   (document.getElementById("experience") || document.body).appendChild(wrap);
@@ -503,6 +657,7 @@ export function initTrainer() {
     status: wrap.querySelector("#trainer-status"),
     barEls: {},
     classEls: {},
+    virtual: wrap.querySelector("#trainer-virtual"),
   };
 
   // 概率条
@@ -548,10 +703,40 @@ export function initTrainer() {
   ui.continuous.querySelector("b").textContent = config.continuous ? "开" : "关";
   ui.continuous.classList.toggle("is-on", config.continuous);
   ui.continuous.addEventListener("click", () => {
+    if (!config.continuous && dataset.counts()[config.captureLabel] >= TARGET_SAMPLES_PER_CLASS) {
+      setStatus(`「${CLASSES.find(c => c.key === config.captureLabel)?.name}」已采满 ${TARGET_SAMPLES_PER_CLASS} 条；可换角度按类别键补采`);
+      return;
+    }
     config.continuous = !config.continuous;
+    if (!config.continuous && dataset.dirty) dataset.save();
     ui.continuous.querySelector("b").textContent = config.continuous ? "开" : "关";
     ui.continuous.classList.toggle("is-on", config.continuous);
-    setStatus(config.continuous ? `连续采集中 → 当前类别「${CLASSES.find(c => c.key === config.captureLabel)?.name}」` : "连续采集已停止");
+    setStatus(config.continuous
+      ? `连续采集中 → 「${CLASSES.find(c => c.key === config.captureLabel)?.name}」最多采集 ${TARGET_SAMPLES_PER_CLASS} 条`
+      : "连续采集已停止");
+  });
+  ui.virtual.addEventListener("click", async () => {
+    ui.virtual.disabled = true;
+    ui.virtual.textContent = "虚拟训练中…";
+    config.takeover = false;
+    ui.takeover.checked = false;
+    saveCfg();
+    try {
+      const generated = addVirtualTrainingSamples();
+      refreshCounts();
+      const result = await trainNN((p, loss) => setStatus(`虚拟训练 ${Math.round(p * 100)}% · loss ${loss.toFixed(3)}`));
+      config.engine = "nn";
+      ui.engine.value = "nn";
+      ui.engineLabel.textContent = "神经网络";
+      saveCfg();
+      setStatus(`已完成虚拟训练：${generated.added} 条合成样本 / ${result.epochs} 轮。样本不代表真实手型，暂未启用 ML 接管。`);
+    } catch (e) {
+      setStatus(e.message);
+    } finally {
+      ui.virtual.disabled = false;
+      ui.virtual.textContent = "虚拟训练";
+      refreshCounts();
+    }
   });
   ui.train.addEventListener("click", async () => {
     ui.train.disabled = true; ui.train.textContent = "训练中…";
@@ -560,7 +745,8 @@ export function initTrainer() {
       config.engine = "nn"; ui.engine.value = "nn"; ui.engineLabel.textContent = "神经网络"; saveCfg();
       setStatus(`训练完成：${r.samples} 条 / ${r.epochs} 轮，已切到神经网络`);
     } catch (e) { setStatus(e.message); }
-    ui.train.disabled = false; ui.train.textContent = "训练模型";
+    ui.train.textContent = "训练模型";
+    refreshCounts();
   });
   ui.export.addEventListener("click", () => {
     const blob = new Blob([dataset.toJSON()], { type: "application/json" });
@@ -620,7 +806,8 @@ export function initTrainer() {
 function doCapture(label) {
   config.captureLabel = label;
   const r = capture(label);
-  setStatus(r.msg);
+  const count = dataset.counts()[label];
+  setStatus(r.ok ? `${r.msg} · ${count}/${TARGET_SAMPLES_PER_CLASS} 条` : r.msg);
   if (r.ok) refreshCounts();
 }
 
@@ -632,23 +819,42 @@ function refreshCounts() {
   for (const k of CLASS_KEYS) {
     const el = ui.classEls[k];
     if (!el) continue;
-    el.querySelector(".trainer__class-count").textContent = c[k];
+    el.querySelector(".trainer__class-count").textContent = `${Math.min(c[k], TARGET_SAMPLES_PER_CLASS)}/${TARGET_SAMPLES_PER_CLASS}`;
+    el.title = `${c[k]} 条样本；完整训练至少需要 ${MIN_SAMPLES_PER_CLASS} 条`;
     el.classList.toggle("is-active", config.captureLabel === k);
   }
+  const missing = CLASSES.filter(item => c[item.key] < MIN_SAMPLES_PER_CLASS);
+  ui.train.disabled = missing.length > 0;
+  ui.train.title = missing.length
+    ? `每种手势至少 ${MIN_SAMPLES_PER_CLASS} 条；未达标：${missing.map(item => item.name).join("、")}`
+    : "使用全部六种手势样本训练神经网络";
   if (onCountsChanged) onCountsChanged(c);
   // 连续采集时，把当前类别高亮
 }
 
 let lastHudAt = 0;
 let lastCaptureAt = 0;
+let lastCaptureSaveAt = 0;
 /** 每帧调用：更新实时 HUD + 连续采集（HUD 跟随摄像头帧率实时刷新） */
 export function updateTrainer(nowT) {
   if (!ui || ui.wrap.classList.contains("is-hidden")) return;
   // 连续采集：独立节流，与 HUD 刷新解耦
-  if (config.continuous && lastFeatures && nowT - lastCaptureAt > 90) {
+  if (config.continuous && lastFeatures && nowT - lastCaptureAt > 220) {
     lastCaptureAt = nowT;
-    dataset.add(lastFeatures, config.captureLabel);
-    refreshCounts();
+    const label = config.captureLabel;
+    if (dataset.counts()[label] >= TARGET_SAMPLES_PER_CLASS) {
+      stopContinuousCapture(label);
+    } else {
+      dataset.add(lastFeatures, label, { persist: false });
+      refreshCounts();
+      if (nowT - lastCaptureSaveAt >= 1000) {
+        dataset.save();
+        lastCaptureSaveAt = nowT;
+      }
+      if (dataset.counts()[label] >= TARGET_SAMPLES_PER_CLASS) {
+        stopContinuousCapture(label);
+      }
+    }
   }
   // HUD 只做极轻节流（跟随视频帧，几乎无感）
   if (nowT - lastHudAt < 16) return;
@@ -675,6 +881,14 @@ export function updateTrainer(nowT) {
     setStatus("拿不准？摆好姿势按对应数字键 1–6 教它一次");
     lastStatusAt = nowT;
   }
+}
+function stopContinuousCapture(label) {
+  config.continuous = false;
+  if (dataset.dirty) dataset.save();
+  ui.continuous.querySelector("b").textContent = "关";
+  ui.continuous.classList.remove("is-on");
+  setStatus(`「${CLASSES.find(c => c.key === label)?.name}」已采满 ${TARGET_SAMPLES_PER_CLASS} 条，请换下一类手势`);
+  refreshCounts();
 }
 let lastStatusAt = 0;
 
