@@ -2,7 +2,6 @@
 // app.js — MediaPipe 手势识别 + 全部 UI 交互
 // ============================================================
 import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, pulsePhoto } from "./main.js";
-import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 import { gesture, photos, bus } from "./store.js";
 import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, togglePreviewMode, config as learnConfig } from "./gesture-learn.js";
 
@@ -11,6 +10,7 @@ console.log("✅ app.js loaded");
 /* --------------------- DOM --------------------- */
 const $ = (id) => document.getElementById(id);
 const isWeChatBrowser = /MicroMessenger/i.test(navigator.userAgent);
+const isMobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const root = $("experience");
 const els = {
   intro: $("intro"),
@@ -342,10 +342,21 @@ function loadHandModel() {
 }
 
 async function initializeHandModel() {
-  setModelStatus("正在准备手势识别…");
+  setModelStatus("正在下载手势识别模型…");
+  const controller = new AbortController();
+  const downloadTimeout = setTimeout(() => controller.abort(), 90000);
   try {
+    const [runtime, response] = await Promise.all([
+      import("./vendor/mediapipe/vision_bundle.mjs"),
+      fetch(new URL("./hand_landmarker.task", import.meta.url), { signal: controller.signal }),
+    ]);
+    if (!response.ok) throw new Error(`Failed to fetch hand model: ${response.status}`);
+    setModelStatus("正在读取手势模型…");
+    const modelBuffer = new Uint8Array(await response.arrayBuffer());
+    setModelStatus("正在启动手势识别…");
+    const { HandLandmarker, FilesetResolver } = runtime;
     const opts = (delegate) => ({
-      baseOptions: { modelAssetPath: "./hand_landmarker.task", delegate },
+      baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer), delegate },
       numHands: 2,
       runningMode: "VIDEO",
       minHandDetectionConfidence: 0.55,
@@ -368,6 +379,8 @@ async function initializeHandModel() {
     setModelStatus("手势模型加载失败 · 请刷新重试或使用漫游模式", "error");
     showToast("手势模型加载失败，请检查网络后点摄像头重试", 4500);
     return false;
+  } finally {
+    clearTimeout(downloadTimeout);
   }
 }
 
@@ -1295,12 +1308,6 @@ async function startCamera() {
       return;
     }
 
-    if (!handLandmarker) {
-      els.startLabel.textContent = "正在加载手势…";
-      const ok = await loadHandModel();
-      if (!ok || !handLandmarker) return;
-    }
-
     if (!stream) {
       els.startLabel.textContent = "正在开启摄像头…";
       stream = await navigator.mediaDevices.getUserMedia({
@@ -1321,6 +1328,17 @@ async function startCamera() {
       lastInferenceAt = -Infinity;
     }
 
+    if (!handLandmarker) {
+      els.startLabel.textContent = "正在加载手势…";
+      const ok = await loadHandModel();
+      if (!ok || !handLandmarker) {
+        stream?.getTracks().forEach((track) => track.stop());
+        stream = null;
+        els.webcam.srcObject = null;
+        els.webcam.classList.remove("is-playing");
+        return;
+      }
+    }
     enterExperience(true);
     startLoop();
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
@@ -1450,4 +1468,4 @@ document.addEventListener("keydown", (e) => {
 
 console.log("✅ 全部交互已绑定");
 
-loadHandModel();
+if (!isMobileDevice) loadHandModel();
