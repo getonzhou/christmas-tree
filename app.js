@@ -355,13 +355,13 @@ async function loadHandModel() {
     // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
     const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
     try {
-      handLandmarker = await createHandLandmarker(vision, opts("GPU"), 30000);
+      handLandmarker = await createHandLandmarker(vision, opts("GPU"), 180000);
     } catch (e) {
       console.warn("GPU 推理不可用，回退 CPU", e);
       setStatus("正在切换到 CPU 手势识别…");
       // GPU 失败后需要重新获取 wasm 文件集，否则 GPU 上下文可能已污染
       const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-      handLandmarker = await createHandLandmarker(visionCpu, opts("CPU"), 45000);
+      handLandmarker = await createHandLandmarker(visionCpu, opts("CPU"), 180000);
     }
     modelOk = true;
     setStatus("手势识别已就绪 · 点击开启摄像头", "ready");
