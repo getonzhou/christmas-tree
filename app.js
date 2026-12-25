@@ -303,26 +303,65 @@ function setStatus(text, kind = "") {
   els.loadStatus.classList.toggle("is-error", kind === "error");
 }
 
-async function loadHandModel() {
-  setStatus("正在准备手势识别…");
-  const opts = (delegate) => ({
-    baseOptions: { modelAssetPath: "./hand_landmarker.task", delegate },
-    numHands: 2,
-    runningMode: "VIDEO",
-    minHandDetectionConfidence: 0.55,
-    minHandPresenceConfidence: 0.55,
-    minTrackingConfidence: 0.5,
+async function createHandLandmarker(vision, options, timeoutMs) {
+  let timedOut = false;
+  let timeoutId;
+  const creation = HandLandmarker.createFromOptions(vision, options).then((landmarker) => {
+    if (timedOut) {
+      landmarker.close();
+      throw new Error("HandLandmarker initialization timed out");
+    }
+    return landmarker;
+  });
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      reject(new Error("HandLandmarker initialization timed out"));
+    }, timeoutMs);
   });
   try {
+    return await Promise.race([creation, timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function loadHandModel() {
+  setStatus("正在下载手势识别模型…");
+  try {
+    const controller = new AbortController();
+    const downloadTimeout = setTimeout(() => controller.abort(), 90000);
+    let modelBuffer;
+    try {
+      const response = await fetch(new URL("./hand_landmarker.task", import.meta.url), {
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to fetch hand model: ${response.status}`);
+      }
+      modelBuffer = new Uint8Array(await response.arrayBuffer());
+    } finally {
+      clearTimeout(downloadTimeout);
+    }
+    setStatus("正在启动手势识别…");
+    const opts = (delegate) => ({
+      baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer), delegate },
+      numHands: 2,
+      runningMode: "VIDEO",
+      minHandDetectionConfidence: 0.55,
+      minHandPresenceConfidence: 0.55,
+      minTrackingConfidence: 0.5,
+    });
     // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
     const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
     try {
-      handLandmarker = await HandLandmarker.createFromOptions(vision, opts("GPU"));
+      handLandmarker = await createHandLandmarker(vision, opts("GPU"), 30000);
     } catch (e) {
       console.warn("GPU 推理不可用，回退 CPU", e);
+      setStatus("正在切换到 CPU 手势识别…");
       // GPU 失败后需要重新获取 wasm 文件集，否则 GPU 上下文可能已污染
       const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-      handLandmarker = await HandLandmarker.createFromOptions(visionCpu, opts("CPU"));
+      handLandmarker = await createHandLandmarker(visionCpu, opts("CPU"), 45000);
     }
     modelOk = true;
     setStatus("手势识别已就绪 · 点击开启摄像头", "ready");
