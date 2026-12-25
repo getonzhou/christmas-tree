@@ -1328,12 +1328,18 @@ async function startCamera() {
       lastInferenceAt = -Infinity;
     }
 
-    enterExperience(true);
     if (!handLandmarker) {
       els.startLabel.textContent = "正在加载手势…";
       const ok = await loadHandModel();
-      if (!ok || !handLandmarker) return;
+      if (!ok || !handLandmarker) {
+        stream?.getTracks().forEach((track) => track.stop());
+        stream = null;
+        els.webcam.srcObject = null;
+        els.webcam.classList.remove("is-playing");
+        return;
+      }
     }
+    enterExperience(true);
     startLoop();
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
   } catch (e) {
