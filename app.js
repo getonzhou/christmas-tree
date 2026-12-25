@@ -2,7 +2,6 @@
 // app.js — MediaPipe 手势识别 + 全部 UI 交互
 // ============================================================
 import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, pulsePhoto } from "./main.js";
-import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 import { gesture, photos, bus } from "./store.js";
 import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, togglePreviewMode, config as learnConfig } from "./gesture-learn.js";
 
@@ -10,6 +9,7 @@ console.log("✅ app.js loaded");
 
 /* --------------------- DOM --------------------- */
 const $ = (id) => document.getElementById(id);
+const isQQBrowser = /(?:MQQBrowser|QQBrowser|QQ\/|TIM\/)/i.test(navigator.userAgent);
 const root = $("experience");
 const els = {
   intro: $("intro"),
@@ -73,9 +73,8 @@ const els = {
 
 /* --------------------- 状态 --------------------- */
 let handLandmarker = null;
-let modelResolve;
-const modelReady = new Promise((res) => { modelResolve = res; });
-let modelOk = false;
+let handModelPromise = null;
+let cameraStarting = false;
 let stream = null;
 let loopRunning = false;
 let lastVideoTime = -1;
@@ -303,7 +302,13 @@ function setStatus(text, kind = "") {
   els.loadStatus.classList.toggle("is-error", kind === "error");
 }
 
-async function createHandLandmarker(vision, options, timeoutMs) {
+function setModelStatus(text, kind = "") {
+  setStatus(text, kind);
+  els.gestureTitle.textContent = text;
+  els.gestureSub.textContent = kind === "error" ? "检查网络后点摄像头重试" : "首次加载中，请保持页面打开";
+}
+
+async function createHandLandmarker(HandLandmarker, vision, options, timeoutMs) {
   let timedOut = false;
   let timeoutId;
   const creation = HandLandmarker.createFromOptions(vision, options).then((landmarker) => {
@@ -326,55 +331,55 @@ async function createHandLandmarker(vision, options, timeoutMs) {
   }
 }
 
-async function loadHandModel() {
-  setStatus("正在下载手势识别模型…");
+function loadHandModel() {
+  if (handLandmarker) return Promise.resolve(true);
+  if (handModelPromise) return handModelPromise;
+  handModelPromise = initializeHandModel().finally(() => { handModelPromise = null; });
+  return handModelPromise;
+}
+
+async function initializeHandModel() {
+  setModelStatus("正在下载手势识别模型…");
+  const controller = new AbortController();
+  const downloadTimeout = setTimeout(() => controller.abort(), 90000);
   try {
-    const controller = new AbortController();
-    const downloadTimeout = setTimeout(() => controller.abort(), 90000);
-    let modelBuffer;
-    try {
-      const response = await fetch(new URL("./hand_landmarker.task", import.meta.url), {
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to fetch hand model: ${response.status}`);
-      }
-      modelBuffer = new Uint8Array(await response.arrayBuffer());
-    } finally {
-      clearTimeout(downloadTimeout);
-    }
-    setStatus("正在启动手势识别…");
+    const [runtime, response] = await Promise.all([
+      import("./vendor/mediapipe/vision_bundle.mjs"),
+      fetch(new URL("./hand_landmarker.task", import.meta.url), { signal: controller.signal }),
+    ]);
+    if (!response.ok) throw new Error(`Failed to fetch hand model: ${response.status}`);
+    setModelStatus("正在读取手势模型…");
+    const modelBuffer = new Uint8Array(await response.arrayBuffer());
+    setModelStatus("正在启动手势识别…");
+    const { HandLandmarker, FilesetResolver } = runtime;
     const opts = (delegate) => ({
       baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer), delegate },
-      numHands: 2,
+      numHands: isQQBrowser ? 1 : 2,
       runningMode: "VIDEO",
       minHandDetectionConfidence: 0.55,
       minHandPresenceConfidence: 0.55,
       minTrackingConfidence: 0.5,
     });
-    // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
     const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
     try {
-      handLandmarker = await createHandLandmarker(vision, opts("GPU"), 180000);
+      handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("GPU"), 180000);
     } catch (e) {
       console.warn("GPU 推理不可用，回退 CPU", e);
-      setStatus("正在切换到 CPU 手势识别…");
-      // GPU 失败后需要重新获取 wasm 文件集，否则 GPU 上下文可能已污染
+      setModelStatus("正在切换到 CPU 手势识别…");
       const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-      handLandmarker = await createHandLandmarker(visionCpu, opts("CPU"), 180000);
+      handLandmarker = await createHandLandmarker(HandLandmarker, visionCpu, opts("CPU"), 180000);
     }
-    modelOk = true;
-    setStatus("手势识别已就绪 · 点击开启摄像头", "ready");
+    setModelStatus("手势识别已就绪 · 点击开启摄像头", "ready");
+    return true;
   } catch (err) {
     console.error("手势模型加载失败", err);
-    modelOk = false;
-    setStatus("手势模型加载失败 · 请刷新重试或使用漫游模式", "error");
-    showToast("手势模型加载失败，请刷新页面重试", 4500);
+    setModelStatus("手势模型加载失败 · 请刷新重试或使用漫游模式", "error");
+    showToast("手势模型加载失败，请检查网络后点摄像头重试", 4500);
+    return false;
   } finally {
-    modelResolve?.(modelOk);
+    clearTimeout(downloadTimeout);
   }
 }
-loadHandModel();
 
 /* ============================================================
    三、手势分类
@@ -1287,46 +1292,61 @@ function enterExperience(withCamera) {
 }
 
 async function startCamera() {
-  if (stream) { enterExperience(true); startLoop(); return; }
+  if (cameraStarting) return;
+  cameraStarting = true;
 
-  // 模型未就绪时先等待，而不是静默无响应
-  if (!handLandmarker) {
-    els.startLabel.textContent = "模型加载中…";
-    setStatus("手势模型加载中，请稍候…");
-    const ok = await modelReady;
-    if (!ok || !handLandmarker) {
-      els.startLabel.textContent = "开启摄像头";
-      showToast("手势模型加载失败，请刷新页面重试", 4500);
+  try {
+    if (!window.isSecureContext || typeof navigator.mediaDevices?.getUserMedia !== "function") {
+      const message = isQQBrowser
+        ? "QQ 内置浏览器无法调用实时摄像头，请点右上角菜单选择“在浏览器打开”"
+        : "当前浏览器无法调用摄像头，请使用 HTTPS 页面和支持摄像头的浏览器";
+      setModelStatus(message, "error");
+      showToast(message, 7000);
       return;
     }
-  }
 
-  els.startLabel.textContent = "正在开启…";
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: "user",
-        width: { ideal: 480 },
-        height: { ideal: 360 },
-        frameRate: { ideal: 24, max: 30 },
-      },
-      audio: false,
-    });
-    els.webcam.srcObject = stream;
-    await els.webcam.play();
-    els.overlay.width = els.webcam.videoWidth || 1280;
-    els.overlay.height = els.webcam.videoHeight || 720;
-    els.webcam.classList.add("is-playing");
-    lastVideoTime = -1;
-    lastInferenceAt = -Infinity;
+    if (!stream) {
+      els.startLabel.textContent = "正在开启摄像头…";
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: isQQBrowser ? 360 : 480 },
+          height: { ideal: isQQBrowser ? 270 : 360 },
+          frameRate: { ideal: isQQBrowser ? 18 : 24, max: isQQBrowser ? 20 : 30 },
+        },
+        audio: false,
+      });
+      els.webcam.srcObject = stream;
+      await els.webcam.play();
+      els.overlay.width = els.webcam.videoWidth || 1280;
+      els.overlay.height = els.webcam.videoHeight || 720;
+      els.webcam.classList.add("is-playing");
+      lastVideoTime = -1;
+      lastInferenceAt = -Infinity;
+    }
+
     enterExperience(true);
+    if (!handLandmarker) {
+      els.startLabel.textContent = "正在加载手势…";
+      const ok = await loadHandModel();
+      if (!ok || !handLandmarker) return;
+    }
     startLoop();
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
   } catch (e) {
     console.error(e);
-    showToast("摄像头开启失败：" + (e.message || e.name), 4200);
+    const message = isQQBrowser
+      ? "QQ 摄像头启动失败，请检查授权或点右上角菜单选择“在浏览器打开”"
+      : "摄像头开启失败：" + (e.message || e.name);
+    showToast(message, 7000);
+    stream?.getTracks().forEach((track) => track.stop());
+    stream = null;
+    els.webcam.srcObject = null;
+    els.webcam.classList.remove("is-playing");
+  } finally {
+    cameraStarting = false;
+    els.startLabel.textContent = "开启摄像头";
   }
-  els.startLabel.textContent = "开启摄像头";
 }
 
 els.startCamera.addEventListener("click", startCamera);
@@ -1336,10 +1356,10 @@ els.startDemo.addEventListener("click", () => {
 });
 
 els.cameraToggle.addEventListener("click", () => {
-  if (stream) {
+  if (stream && handLandmarker) {
     els.cameraPanel.classList.toggle("is-visible");
   } else {
-    setStatus(handLandmarker ? "点击开启摄像头" : "手势模型加载中…", handLandmarker ? "ready" : "");
+    setStatus(handLandmarker ? "点击开启摄像头" : "点击摄像头时加载手势识别", handLandmarker ? "ready" : "");
     startCamera();
   }
 });
@@ -1377,7 +1397,7 @@ document.addEventListener("fullscreenchange", () => {
 /* ============================================================
    十、检测循环
    ============================================================ */
-const MIN_INFERENCE_INTERVAL_MS = 50;
+const MIN_INFERENCE_INTERVAL_MS = isQQBrowser ? 67 : 50;
 function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
