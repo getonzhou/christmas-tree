@@ -9,7 +9,7 @@ console.log("✅ app.js loaded");
 
 /* --------------------- DOM --------------------- */
 const $ = (id) => document.getElementById(id);
-const isQQBrowser = /(?:MQQBrowser|QQBrowser|QQ\/|TIM\/)/i.test(navigator.userAgent);
+const isWeChatBrowser = /MicroMessenger/i.test(navigator.userAgent);
 const root = $("experience");
 const els = {
   intro: $("intro"),
@@ -77,6 +77,8 @@ let handModelPromise = null;
 let cameraStarting = false;
 let stream = null;
 let loopRunning = false;
+let loopGeneration = 0;
+let inferenceFailed = false;
 let lastVideoTime = -1;
 let lastInferenceAt = -Infinity;
 let overlayCtx = els.overlay.getContext("2d");
@@ -354,20 +356,24 @@ async function initializeHandModel() {
     const { HandLandmarker, FilesetResolver } = runtime;
     const opts = (delegate) => ({
       baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer), delegate },
-      numHands: isQQBrowser ? 1 : 2,
+      numHands: isWeChatBrowser ? 1 : 2,
       runningMode: "VIDEO",
-      minHandDetectionConfidence: 0.55,
-      minHandPresenceConfidence: 0.55,
-      minTrackingConfidence: 0.5,
+      minHandDetectionConfidence: isWeChatBrowser ? 0.35 : 0.55,
+      minHandPresenceConfidence: isWeChatBrowser ? 0.4 : 0.55,
+      minTrackingConfidence: isWeChatBrowser ? 0.4 : 0.5,
     });
     const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-    try {
-      handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("GPU"), 180000);
-    } catch (e) {
-      console.warn("GPU 推理不可用，回退 CPU", e);
-      setModelStatus("正在切换到 CPU 手势识别…");
-      const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-      handLandmarker = await createHandLandmarker(HandLandmarker, visionCpu, opts("CPU"), 180000);
+    if (isWeChatBrowser) {
+      handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("CPU"), 180000);
+    } else {
+      try {
+        handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("GPU"), 180000);
+      } catch (e) {
+        console.warn("GPU 推理不可用，回退 CPU", e);
+        setModelStatus("正在切换到 CPU 手势识别…");
+        const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+        handLandmarker = await createHandLandmarker(HandLandmarker, visionCpu, opts("CPU"), 180000);
+      }
     }
     setModelStatus("手势识别已就绪 · 点击开启摄像头", "ready");
     return true;
@@ -826,7 +832,7 @@ function drawTrail() {
    ============================================================ */
 function updateHUD() {
   const label = {
-    idle: ["等待手势", "张开手掌，让树在光里舒展", 0.15],
+    idle: ["等待手势", isWeChatBrowser ? "将一只手放在画面中央，保持光线充足" : "张开手掌，让树在光里舒展", 0.15],
     fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", 1 - gesture.openness],
     open: ["张开 · 绽放", "双手开合，缩放并扩散这棵树", gesture.openness],
     pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", 0.9],
@@ -844,7 +850,7 @@ function updateHUD() {
     item.classList.toggle("is-active", item.dataset.gesture === dockMode);
   });
 
-  els.handCount.textContent = gesture.handCount + " / 2";
+  els.handCount.textContent = gesture.handCount + (isWeChatBrowser ? " / 1" : " / 2");
   els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
   els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
 }
@@ -1297,8 +1303,8 @@ async function startCamera() {
 
   try {
     if (!window.isSecureContext || typeof navigator.mediaDevices?.getUserMedia !== "function") {
-      const message = isQQBrowser
-        ? "QQ 内置浏览器无法调用实时摄像头，请点右上角菜单选择“在浏览器打开”"
+      const message = isWeChatBrowser
+        ? "微信内置浏览器无法调用实时摄像头，请点右上角菜单选择“在浏览器打开”"
         : "当前浏览器无法调用摄像头，请使用 HTTPS 页面和支持摄像头的浏览器";
       setModelStatus(message, "error");
       showToast(message, 7000);
@@ -1310,9 +1316,9 @@ async function startCamera() {
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: "user",
-          width: { ideal: isQQBrowser ? 360 : 480 },
-          height: { ideal: isQQBrowser ? 270 : 360 },
-          frameRate: { ideal: isQQBrowser ? 18 : 24, max: isQQBrowser ? 20 : 30 },
+          width: { ideal: 480 },
+          height: { ideal: 360 },
+          frameRate: { ideal: isWeChatBrowser ? 18 : 24, max: isWeChatBrowser ? 20 : 30 },
         },
         audio: false,
       });
@@ -1335,8 +1341,8 @@ async function startCamera() {
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
   } catch (e) {
     console.error(e);
-    const message = isQQBrowser
-      ? "QQ 摄像头启动失败，请检查授权或点右上角菜单选择“在浏览器打开”"
+    const message = isWeChatBrowser
+      ? "微信摄像头启动失败，请检查授权或点右上角菜单选择“在浏览器打开”"
       : "摄像头开启失败：" + (e.message || e.name);
     showToast(message, 7000);
     stream?.getTracks().forEach((track) => track.stop());
@@ -1356,7 +1362,7 @@ els.startDemo.addEventListener("click", () => {
 });
 
 els.cameraToggle.addEventListener("click", () => {
-  if (stream && handLandmarker) {
+  if (stream && handLandmarker && !inferenceFailed) {
     els.cameraPanel.classList.toggle("is-visible");
   } else {
     setStatus(handLandmarker ? "点击开启摄像头" : "点击摄像头时加载手势识别", handLandmarker ? "ready" : "");
@@ -1397,14 +1403,17 @@ document.addEventListener("fullscreenchange", () => {
 /* ============================================================
    十、检测循环
    ============================================================ */
-const MIN_INFERENCE_INTERVAL_MS = isQQBrowser ? 67 : 50;
+const MIN_INFERENCE_INTERVAL_MS = isWeChatBrowser ? 67 : 50;
 function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
+  inferenceFailed = false;
+  const generation = ++loopGeneration;
 
   function frame(t) {
+    if (!loopRunning || generation !== loopGeneration) return;
     requestAnimationFrame(frame);
-    if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
+    if (inferenceFailed || !stream || !handLandmarker || els.webcam.readyState < 2) return;
     if (els.webcam.currentTime === lastVideoTime) return;
     if (t - lastInferenceAt < MIN_INFERENCE_INTERVAL_MS) return;
     lastVideoTime = els.webcam.currentTime;
@@ -1415,6 +1424,11 @@ function startLoop() {
       results = handLandmarker.detectForVideo(els.webcam, t);
     } catch (e) {
       console.error("detectForVideo", e);
+      inferenceFailed = true;
+      loopRunning = false;
+      loopGeneration++;
+      setModelStatus("手势识别运行出错", "error");
+      showToast("识别摄像头画面失败；请点摄像头按钮重试", 6500);
       return;
     }
 
