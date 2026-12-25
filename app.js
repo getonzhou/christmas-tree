@@ -356,24 +356,20 @@ async function initializeHandModel() {
     const { HandLandmarker, FilesetResolver } = runtime;
     const opts = (delegate) => ({
       baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer), delegate },
-      numHands: isWeChatBrowser ? 1 : 2,
+      numHands: 2,
       runningMode: "VIDEO",
-      minHandDetectionConfidence: isWeChatBrowser ? 0.35 : 0.55,
-      minHandPresenceConfidence: isWeChatBrowser ? 0.4 : 0.55,
-      minTrackingConfidence: isWeChatBrowser ? 0.4 : 0.5,
+      minHandDetectionConfidence: 0.55,
+      minHandPresenceConfidence: 0.55,
+      minTrackingConfidence: 0.5,
     });
     const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-    if (isWeChatBrowser) {
-      handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("CPU"), 180000);
-    } else {
-      try {
-        handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("GPU"), 180000);
-      } catch (e) {
-        console.warn("GPU 推理不可用，回退 CPU", e);
-        setModelStatus("正在切换到 CPU 手势识别…");
-        const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-        handLandmarker = await createHandLandmarker(HandLandmarker, visionCpu, opts("CPU"), 180000);
-      }
+    try {
+      handLandmarker = await createHandLandmarker(HandLandmarker, vision, opts("GPU"), 180000);
+    } catch (e) {
+      console.warn("GPU 推理不可用，回退 CPU", e);
+      setModelStatus("正在切换到 CPU 手势识别…");
+      const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+      handLandmarker = await createHandLandmarker(HandLandmarker, visionCpu, opts("CPU"), 180000);
     }
     setModelStatus("手势识别已就绪 · 点击开启摄像头", "ready");
     return true;
@@ -832,7 +828,7 @@ function drawTrail() {
    ============================================================ */
 function updateHUD() {
   const label = {
-    idle: ["等待手势", isWeChatBrowser ? "将一只手放在画面中央，保持光线充足" : "张开手掌，让树在光里舒展", 0.15],
+    idle: ["等待手势", "张开手掌，让树在光里舒展", 0.15],
     fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", 1 - gesture.openness],
     open: ["张开 · 绽放", "双手开合，缩放并扩散这棵树", gesture.openness],
     pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", 0.9],
@@ -850,7 +846,7 @@ function updateHUD() {
     item.classList.toggle("is-active", item.dataset.gesture === dockMode);
   });
 
-  els.handCount.textContent = gesture.handCount + (isWeChatBrowser ? " / 1" : " / 2");
+  els.handCount.textContent = gesture.handCount + " / 2";
   els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
   els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
 }
@@ -1318,7 +1314,7 @@ async function startCamera() {
           facingMode: "user",
           width: { ideal: 480 },
           height: { ideal: 360 },
-          frameRate: { ideal: isWeChatBrowser ? 18 : 24, max: isWeChatBrowser ? 20 : 30 },
+          frameRate: { ideal: 24, max: 30 },
         },
         audio: false,
       });
@@ -1403,7 +1399,7 @@ document.addEventListener("fullscreenchange", () => {
 /* ============================================================
    十、检测循环
    ============================================================ */
-const MIN_INFERENCE_INTERVAL_MS = isWeChatBrowser ? 67 : 50;
+const MIN_INFERENCE_INTERVAL_MS = 50;
 function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
