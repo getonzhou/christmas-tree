@@ -326,6 +326,19 @@ async function createHandLandmarker(vision, options, timeoutMs) {
   }
 }
 
+async function resolveVision(FilesetResolver) {
+  let timeoutId;
+  try {
+    return await Promise.race([
+      FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm"),
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("MediaPipe WASM initialization timed out")), 60000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 async function loadHandModel() {
   setStatus("正在下载手势识别模型…");
   try {
@@ -353,14 +366,14 @@ async function loadHandModel() {
       minTrackingConfidence: 0.5,
     });
     // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
-    const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+    const vision = await resolveVision(FilesetResolver);
     try {
       handLandmarker = await createHandLandmarker(vision, opts("GPU"), 180000);
     } catch (e) {
       console.warn("GPU 推理不可用，回退 CPU", e);
       setStatus("正在切换到 CPU 手势识别…");
       // GPU 失败后需要重新获取 wasm 文件集，否则 GPU 上下文可能已污染
-      const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+      const visionCpu = await resolveVision(FilesetResolver);
       handLandmarker = await createHandLandmarker(visionCpu, opts("CPU"), 180000);
     }
     modelOk = true;
